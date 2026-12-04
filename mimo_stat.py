@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -33,6 +34,9 @@ CONFIG_DIR = Path(__file__).resolve().parent / "conf"
 CONFIG_FILE = CONFIG_DIR / "config.yml"
 CACHE_FILE = CONFIG_DIR / "cache.json"
 CACHE_TTL = 30    # MiMo 缓存有效期（秒）
+LOGIN_LOCK_FILE = CONFIG_DIR / "login.lock"   # 登录单飞锁：同一时刻只允许一个实例开浏览器
+LOGIN_LOCK_STALE = 360   # 锁过期秒数（登录最长 300s + 缓冲），超时视为持有者已崩溃可抢占
+LOGIN_LOCK_WAIT = 5      # 无锁时等待其他实例完成登录的秒数
 HISTORY_FILE = CONFIG_DIR / "history.json"    # 已定稿历史（区分模型），跨天/月复用
 HISTORY_KEEP_DAYS = 90      # 历史文件保留的天数
 HISTORY_KEEP_MONTHS = 24  # 历史文件保留的月数
@@ -92,8 +96,65 @@ def update_cookie(cookie: str) -> None:
     print(f"Cookie 已更新到 {CONFIG_FILE}")
 
 
+def _acquire_login_lock() -> bool:
+    """获取登录单飞锁；已被他人持有返回 False，锁文件过期则抢占。"""
+    try:
+        fd = os.open(LOGIN_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return True
+    except FileExistsError:
+        try:
+            if time.time() - LOGIN_LOCK_FILE.stat().st_mtime > LOGIN_LOCK_STALE:
+                LOGIN_LOCK_FILE.unlink()
+                return _acquire_login_lock()   # 抢占过期锁后再试一次
+        except FileNotFoundError:
+            return _acquire_login_lock()
+        return False
+
+
+def _release_login_lock() -> None:
+    try:
+        LOGIN_LOCK_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _cookie_valid(config: dict) -> bool:
+    """用一次轻量 API 探测 cookie 是否有效；网络错误不视为失效（避免误开浏览器）。"""
+    if not config.get("cookie"):
+        return False
+    try:
+        get_balance(config)
+        return True
+    except AuthError:
+        return False
+    except Exception:
+        return True
+
+
 def login_with_browser() -> bool:
-    """通过浏览器登录获取 Cookie。返回 True 表示成功，False 表示失败。"""
+    """通过浏览器登录获取 Cookie（单飞锁：多实例并发刷新时只有持锁者开浏览器）。
+
+    返回 True 表示成功（含"其他实例已刷新、直接沿用"），False 表示失败。
+    """
+    deadline = time.time() + LOGIN_LOCK_WAIT
+    while not _acquire_login_lock():
+        if time.time() >= deadline:
+            print("其他实例正在登录，本次跳过浏览器。", file=sys.stderr)
+            return False
+        time.sleep(1)
+    try:
+        # 拿到锁先探测：别的实例可能刚刷新完 cookie，无需再开浏览器
+        if _cookie_valid(load_config()):
+            return True
+        return _login_locked()
+    finally:
+        _release_login_lock()
+
+
+def _login_locked() -> bool:
+    """持有登录锁后执行真正的浏览器登录。"""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -926,8 +987,6 @@ def main():
                 sys.exit(1)
             # 重新加载配置
             config = load_config()
-            # 清除缓存
-            save_cache({"error": "clear"})
         else:
             fmt = format_tmux if args.tmux else format_output
             print(fmt(config, cached["detail"], cached["usage"], cached.get("recent"), cached.get("balance"), cached.get("monthly"), color=args.color))

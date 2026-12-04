@@ -47,6 +47,7 @@ Cookie 获取方式：
 
 - Cookie 过期（API 返回 401）时，程序自动调用 `login_with_browser()` 重新登录
 - 登录失败时，错误信息缓存到 `cache.json`，避免短时间内重复打开浏览器
+- 登录单飞锁 `conf/login.lock`：多实例并发（tmux 高频刷新）时只有持锁者开浏览器，其余等锁 5s 后先探测 cookie 是否已被刷新（`_cookie_valid`），有效则直接沿用；锁 360s 未释放视为持有者崩溃可抢占
 - 缓存中的错误信息格式：`{"error": "错误信息"}`
 - `login_with_browser()` 使用 Playwright 持久化上下文（`./conf/browser-data/`），保存登录状态
 - 需要图形环境（`DISPLAY` 环境变量），SSH/tmux 下会尝试检测 `/tmp/.X11-unix/X0`
