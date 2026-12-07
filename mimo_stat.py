@@ -37,6 +37,7 @@ CACHE_TTL = 30    # MiMo 缓存有效期（秒）
 LOGIN_LOCK_FILE = CONFIG_DIR / "login.lock"   # 登录单飞锁：同一时刻只允许一个实例开浏览器
 LOGIN_LOCK_STALE = 360   # 锁过期秒数（登录最长 300s + 缓冲），超时视为持有者已崩溃可抢占
 LOGIN_LOCK_WAIT = 5      # 无锁时等待其他实例完成登录的秒数
+LOGIN_COOLDOWN = 300     # 登录失败冷却（秒）：失败后 N 秒内自动登录不再开浏览器（手动 -l 绕过），防 tmux 高频刷新反复弹窗
 HISTORY_FILE = CONFIG_DIR / "history.json"    # 已定稿历史（区分模型），跨天/月复用
 HISTORY_KEEP_DAYS = 90      # 历史文件保留的天数
 HISTORY_KEEP_MONTHS = 24  # 历史文件保留的月数
@@ -93,6 +94,11 @@ def update_cookie(cookie: str) -> None:
     config["cookie"] = cookie
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
+    # 新 cookie 已写入，作废旧的登录失败缓存，否则 -t 读到 error 会误报"cookie 过期"
+    try:
+        CACHE_FILE.unlink()
+    except FileNotFoundError:
+        pass
     print(f"Cookie 已更新到 {CONFIG_FILE}")
 
 
@@ -133,11 +139,23 @@ def _cookie_valid(config: dict) -> bool:
         return True
 
 
-def login_with_browser() -> bool:
+def _login_cooldown_active() -> bool:
+    """登录失败冷却是否生效（基于 error 缓存的原始失败时间）。"""
+    try:
+        cache = json.loads(CACHE_FILE.read_text())
+        return "error" in cache and time.time() - cache.get("timestamp", 0) < LOGIN_COOLDOWN
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def login_with_browser(force: bool = False) -> bool:
     """通过浏览器登录获取 Cookie（单飞锁：多实例并发刷新时只有持锁者开浏览器）。
 
+    force=False 时受 LOGIN_COOLDOWN 冷却：距上次登录失败不足 N 秒则直接放弃，不开浏览器。
     返回 True 表示成功（含"其他实例已刷新、直接沿用"），False 表示失败。
     """
+    if not force and _login_cooldown_active():
+        return False
     deadline = time.time() + LOGIN_LOCK_WAIT
     while not _acquire_login_lock():
         if time.time() >= deadline:
@@ -146,7 +164,8 @@ def login_with_browser() -> bool:
         time.sleep(1)
     try:
         # 拿到锁先探测：别的实例可能刚刷新完 cookie，无需再开浏览器
-        if _cookie_valid(load_config()):
+        # 手动 -l（force）跳过探测：GET 可能有效但 POST 缺 ph 仍 401，需强制重登补齐
+        if not force and _cookie_valid(load_config()):
             return True
         return _login_locked()
     finally:
@@ -187,20 +206,21 @@ def _login_locked() -> bool:
             )
             page = context.new_page()
 
-            # 访问 platform.xiaomimimo.com
-            page.goto("https://platform.xiaomimimo.com/console/plan-manage")
+            # 访问 MiMo 控制台（老域名 platform.xiaomimimo.com 已 302 迁移到 mimo.mi.com）
+            page.goto("https://mimo.mi.com/platform/console")
 
             # 等待用户登录（最多 5 分钟）
-            # 循环检查是否已登录（检测 api-platform_serviceToken cookie）
+            # 循环检查是否已登录（检测 serviceToken 类 cookie；平台迁移后名字可能不同）
             print("等待登录中... (最多 5 分钟)", file=sys.stderr)
             for i in range(300):  # 300秒 = 5分钟
                 time.sleep(1)
                 cookies = context.cookies()
-                has_token = any(c["name"] == "api-platform_serviceToken" for c in cookies)
+                has_token = any("serviceToken" in c["name"] for c in cookies)
                 if has_token:
                     break
             else:
-                print("错误: 登录超时", file=sys.stderr)
+                names = sorted({c["name"] for c in context.cookies()})
+                print(f"错误: 登录超时，当前 cookie: {names}", file=sys.stderr)
                 context.close()
                 return False
 
@@ -212,20 +232,16 @@ def _login_locked() -> bool:
         print(f"错误: 浏览器启动失败 - {e}", file=sys.stderr)
         return False
 
-    # 提取需要的 Cookie
+    # 提取需要的 Cookie（按模式匹配，兼容平台迁移后的改名：mimo-mi-st_serviceToken 等）
+    print(f"登录获得 cookies: {sorted({c['name'] for c in cookies})}", file=sys.stderr)
     cookie_parts = []
     for cookie in cookies:
-        if cookie["name"] in [
-            "serviceToken",
-            "xiaomichatbot_ph",
-            "api-platform_serviceToken",
-            "userId",
-            "api-platform_slh",
-            "api-platform_ph",
-        ]:
+        name = cookie["name"]
+        if ("serviceToken" in name or "_ph" in name or "_slh" in name
+                or name in ("userId", "xiaomichatbot_ph")):
             # 确保值不包含多余的引号
             value = cookie["value"].strip('"')
-            cookie_parts.append(f'{cookie["name"]}="{value}"')
+            cookie_parts.append(f'{name}="{value}"')
 
     if not cookie_parts:
         print("错误: 未获取到有效的 Cookie", file=sys.stderr)
@@ -455,9 +471,9 @@ def get_balance(config: dict) -> dict:
 
 
 def get_ph_from_cookie(cookie: str) -> str:
-    """从 cookie 中提取 api-platform_ph 值。"""
+    """从 cookie 中提取 ph 值（兼容旧名 api-platform_ph 与新名 mimo-mi-st_ph）。"""
     for item in cookie.split(";"):
-        if "api-platform_ph" in item:
+        if "_ph=" in item:
             return item.strip().split("=", 1)[1].strip('"')
     return ""
 
@@ -467,8 +483,8 @@ def api_post(config: dict, path: str, data: dict) -> dict:
     ph = get_ph_from_cookie(config["cookie"])
     url = f"{config['base_url']}/api/v1{path}"
     if ph:
-        # 对 ph 值进行 URL 编码，特别是 + 号需要编码为 %2B
-        url += f"?api-platform_ph={quote(ph, safe='')}"
+        # 参数名随平台迁移改为 mimo-mi-st_ph（旧名 api-platform_ph 已 401）；值需 URL 编码（+ → %2B）
+        url += f"?mimo-mi-st_ph={quote(ph, safe='')}"
     # body 必须与签名时的字符串完全一致，故手动序列化（无空格，同前端 JSON.stringify）
     body = json.dumps(data, separators=(",", ":"))
     resp = _signed_request(config, "POST", url, body)
@@ -947,9 +963,9 @@ def main():
     parser.add_argument("-l", "--login", action="store_true", help="通过浏览器登录获取 cookie")
     args = parser.parse_args()
 
-    # 如果提供了 login 参数，通过浏览器登录获取 cookie
+    # 如果提供了 login 参数，通过浏览器登录获取 cookie（手动登录绕过冷却）
     if args.login:
-        login_with_browser()
+        login_with_browser(force=True)
         return
 
     # 如果提供了 cookie 参数，更新配置文件并退出
@@ -978,8 +994,9 @@ def main():
         if "error" in cached:
             print("Cookie 已过期，正在重新登录...", file=sys.stderr)
             if not login_with_browser():
-                # 登录失败，缓存错误信息
-                save_cache({"error": "登录失败，请手动获取 Cookie 后运行: mimo-stat -C \"<cookie>\""})
+                # 冷却期内不重写 error（重写会刷新时间戳导致无限续命，永远走不到 API）
+                if not _login_cooldown_active():
+                    save_cache({"error": "登录失败，请手动获取 Cookie 后运行: mimo-stat -C \"<cookie>\""})
                 if args.tmux:
                     print(f"{ICON_MIMO}login failed")
                 else:
@@ -1008,8 +1025,9 @@ def main():
         # 认证失败，自动重新登录
         print("Cookie 已过期，正在重新登录...", file=sys.stderr)
         if not login_with_browser():
-            # 登录失败，缓存错误信息
-            save_cache({"error": "登录失败，请手动获取 Cookie 后运行: mimo-stat -C \"<cookie>\""})
+            # 冷却期内不重写 error（防时间戳无限续命）
+            if not _login_cooldown_active():
+                save_cache({"error": "登录失败，请手动获取 Cookie 后运行: mimo-stat -C \"<cookie>\""})
             if args.tmux:
                 print(f"{ICON_MIMO}login failed")
             else:
