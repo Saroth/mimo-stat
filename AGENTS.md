@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-单文件 Python CLI 工具 (`mimo_stat.py`)，用于查询小米 MiMo 平台 (platform.xiaomimimo.com) 的 token 使用量数据，支持 tmux 状态栏集成。支持浏览器自动登录、Cookie 过期自动续期、可配置的数值显示模式。
+单文件 Python CLI 工具 (`mimo_stat.py`)，用于查询小米 MiMo 平台 (mimo.mi.com) 的 token 使用量数据，支持 tmux 状态栏集成。支持浏览器自动登录、Cookie 过期自动续期、可配置的数值显示模式。
 
 ## 快速开始
 
@@ -29,7 +29,7 @@ mimo-stat -c "cookie_string" # 手动设置 Cookie
 首次运行会自动创建 `./conf/config.yml`，包含以下配置项：
 
 ```yaml
-base_url: https://platform.xiaomimimo.com
+base_url: https://mimo.mi.com   # 代码拼 {base_url}/api/v1{path}，勿带 /api/v1 后缀
 cookie: ""
 display:
   recent_days: 3       # 最近 N 天每日消耗
@@ -46,15 +46,27 @@ Cookie 获取方式：
 ## 认证与自动续期
 
 - Cookie 过期（API 返回 401）时，程序自动调用 `login_with_browser()` 重新登录
-- 登录失败时，错误信息缓存到 `cache.json`，避免短时间内重复打开浏览器
+- **登录失败冷却 `LOGIN_COOLDOWN = 300`**：距上次失败 300s 内自动登录直接放弃不开浏览器（防 tmux 高频刷新反复弹窗）；手动 `-l` 传 `force=True` 绕过冷却，且**跳过 `_cookie_valid` GET 探测**强制重登（GET 可能通但 POST 缺 ph 仍 401，探测会误判有效）
+- **error 缓存不可续命**：冷却期内登录失败不重写 `cache.json`（重写会刷新 timestamp → 冷却无限顺延 → 死循环永远走不到 API）；`update_cookie()` 写入新 cookie 时删除 error 缓存，否则 `-t` 读到残留 error 误报"cookie 过期"
 - 登录单飞锁 `conf/login.lock`：多实例并发（tmux 高频刷新）时只有持锁者开浏览器，其余等锁 5s 后先探测 cookie 是否已被刷新（`_cookie_valid`），有效则直接沿用；锁 360s 未释放视为持有者崩溃可抢占
 - 缓存中的错误信息格式：`{"error": "错误信息"}`
-- `login_with_browser()` 使用 Playwright 持久化上下文（`./conf/browser-data/`），保存登录状态
+- `login_with_browser()` 使用 Playwright 持久化上下文（`./conf/browser-data/`），保存登录状态；登录 goto `https://mimo.mi.com/platform/console`，轮询任意含 `serviceToken` 的 cookie 判定成功，超时会打印当前全量 cookie 名便于诊断
+- cookie 提取按模式匹配（`serviceToken`/`_ph`/`_slh`/`userId`），不写死名字（平台迁移改过名）
 - 需要图形环境（`DISPLAY` 环境变量），SSH/tmux 下会尝试检测 `/tmp/.X11-unix/X0`
 
 ## API 认证特殊处理
 
-POST 请求需要从 cookie 中提取 `api-platform_ph`，作为 URL 查询参数附加，并进行 URL 编码（特别是 `+` → `%2B`）。详见 `get_ph_from_cookie()` 和 `api_post()`。
+POST 请求需要从 cookie 中提取 ph 值，作为 URL 查询参数附加，并进行 URL 编码（特别是 `+` → `%2B`）。详见 `get_ph_from_cookie()` 和 `api_post()`。
+
+**平台迁移改名（2026-12 实测）**：老域名 `platform.xiaomimimo.com` 已 302 到 `mimo.mi.com`，且重定向会丢原始 path（如 `/api/v1/tokenPlan/detail` → `/platform/api/v1`）导致 404——必须直连新域名，不能依赖跟随重定向。cookie 与 query 参数名同步改名，旧名一律 401：
+
+| 旧名 | 新名 |
+|------|------|
+| `api-platform_serviceToken` | `mimo-mi-st_serviceToken` |
+| `api-platform_ph`（cookie 与 query 参数名） | `mimo-mi-st_ph` |
+| `api-platform_slh` | `mimo-mi-st_slh` |
+
+注意：GET 端点只认 serviceToken 即 200，**POST 才校验 ph**——只测 GET 会误判 cookie 有效。
 
 ### 请求签名（2026-11 起强制）
 
@@ -112,16 +124,16 @@ POST 请求需要从 cookie 中提取 `api-platform_ph`，作为 URL 查询参�
 
 ## API 端点
 
-基础路径: `https://platform.xiaomimimo.com/api/v1`
+基础路径: `https://mimo.mi.com/api/v1`（2026-12 从 platform.xiaomimimo.com 迁移）
 
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/tokenPlan/detail` | GET | 套餐详情（类型、额度、到期时间） |
 | `/tokenPlan/usage` | GET | 月度使用量（已消耗 credits） |
-| `/usage/token-plan/list` | POST | 使用明细（每日/月度，需带 `api-platform_ph` 参数） |
+| `/usage/token-plan/list` | POST | 使用明细（每日/月度，需带 `mimo-mi-st_ph` 参数） |
 | `/balance` | GET | 账户余额 |
 
-认证方式: 小米账号 Cookie，支持浏览器自动获取。POST 请求需在 URL 中带 `api-platform_ph` 查询参数。
+认证方式: 小米账号 Cookie，支持浏览器自动获取。POST 请求需在 URL 中带 `mimo-mi-st_ph` 查询参数。
 
 ## Token 到 Credit 转换率
 
